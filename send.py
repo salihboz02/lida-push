@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """LIDA "Günün sorusu" göndericisi: zamanı gelen kayıtlara Live Activity başlatma push'u yollar.
 
+Firestore'a yönetici olarak değil, Firebase kullanıcısı SENDER_UID olarak bağlanır: güvenlik kuralları ona yalnız
+pushTargets'ı açar, kullanıcı yedeklerine (users) erişemez. Servis hesabının hiçbir IAM rolü olmamalı.
+
 Yalnız standart kütüphane + openssl + curl (HTTP/2). Depo ve çalışma günlükleri herkese açık:
 token, uid, anahtar ya da proje kimliği hiçbir çıktıya yazılmaz; yalnız sayı aralıkları ve APNs reason adları.
 
@@ -22,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -37,8 +41,11 @@ CORRUPT_DELAY = timedelta(hours=24)    # bozuk kayıt sıranın başını tıkam
 WINDOW_START, WINDOW_END = 10, 22      # yerel saat
 
 APNS_HOST = "https://api.push.apple.com"
-OAUTH_URL = "https://oauth2.googleapis.com/token"
-DATASTORE_SCOPE = "https://www.googleapis.com/auth/datastore"
+SENDER_UID = "lida-push-sender"   # Firestore kurallarındaki adla aynı olmalı
+CUSTOM_TOKEN_AUDIENCE = ("https://identitytoolkit.googleapis.com/"
+                         "google.identity.identitytoolkit.v1.IdentityToolkit")
+SIGN_IN_URL = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken"
+WRITE_WORKERS = 8
 FIRESTORE_URL = "https://firestore.googleapis.com/v1/"
 TOPIC_SUFFIX = ".push-type.liveactivity"
 
@@ -263,7 +270,8 @@ def apns_settings():
     return token, topic
 
 
-def google_access_token():
+def firebase_id_token():
+    """Servis hesabının imzaladığı özel belirteçle SENDER_UID olarak girer."""
     try:
         account = json.loads(env_value("GCP_SA_JSON"))
         email, key = account["client_email"], account["private_key"]
@@ -273,24 +281,47 @@ def google_access_token():
         raise SendError("GCP_SA_JSON, indirilen JSON dosyasının tamamı olmalı") from None
     now = int(time.time())
     assertion = make_jwt({"alg": "RS256", "typ": "JWT"},
-                         {"iss": email, "scope": DATASTORE_SCOPE, "aud": OAUTH_URL,
-                          "iat": now, "exp": now + 3600},
+                         {"iss": email, "sub": email, "aud": CUSTOM_TOKEN_AUDIENCE,
+                          "iat": now, "exp": now + 600, "uid": SENDER_UID},
                          normalize_pem(key), "GCP_SA_JSON")
-    form = urllib.parse.urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                                   "assertion": assertion}).encode("ascii")
-    answer = http_post(OAUTH_URL, form, {"Content-Type": "application/x-www-form-urlencoded"},
-                       "Google OAuth")
-    token = answer.get("access_token") if isinstance(answer, dict) else None
+    headers = {"Content-Type": "application/json",
+               # API anahtarı iOS uygulamasına kısıtlanırsa gerekir.
+               "X-Ios-Bundle-Identifier": env_value("APNS_TOPIC").removesuffix(TOPIC_SUFFIX)}
+    answer = http_post(f"{SIGN_IN_URL}?key={urllib.parse.quote(env_value('FIREBASE_API_KEY'), safe='')}",
+                       json.dumps({"token": assertion, "returnSecureToken": True}).encode("utf-8"),
+                       headers, "Firebase girişi")
+    token = answer.get("idToken") if isinstance(answer, dict) else None
     if not token:
-        raise SendError("Google OAuth erişim anahtarı vermedi")
+        raise SendError("Firebase girişi kimlik belirteci vermedi")
     return token
 
 
 # --- Google HTTP ---------------------------------------------------------------------------
 
+class HttpError(SendError):
+    """`status`: Google'ın hata adı (ör. FAILED_PRECONDITION); bilinmiyorsa boş."""
+
+    def __init__(self, message, status="", retried=False):
+        super().__init__(message)
+        self.status = status
+        self.retried = retried   # önceki denemenin yanıtı kaybolmuş ama işlenmiş olabilir
+
+
+def error_status(data):
+    """Hata yanıtından yalnız büyük harfli durum adı; ayrıntı günlüğe geçmez."""
+    try:
+        answer = json.loads(data)
+        if isinstance(answer, list):   # runQuery ve batchGet hatayı dizi içinde döndürür
+            answer = answer[0]
+        status = answer["error"]["status"]
+        return status if re.fullmatch(r"[A-Z_]{1,40}", status) else ""
+    except (ValueError, KeyError, TypeError, IndexError):
+        return ""
+
+
 def http_post(url, body, headers, label, attempts=3):
     """JSON döndürür. Yeniden deneme güvenli: bütün yazmalar updateTime önkoşullu."""
-    problem = "bağlantı hatası"
+    problem, status = "bağlantı hatası", ""
     for attempt in range(attempts):
         if attempt:
             time.sleep(2 ** attempt)
@@ -300,12 +331,16 @@ def http_post(url, body, headers, label, attempts=3):
                 return json.load(response)
         except urllib.error.HTTPError as error:
             problem = f"HTTP {error.code}"
+            try:
+                status = error_status(error.read(10_000))
+            except OSError:
+                status = ""
             error.close()
             if error.code != 429 and error.code < 500:
                 break
         except (OSError, ValueError):  # URLError ve zaman aşımı OSError'dır
-            problem = "bağlantı hatası"
-    raise SendError(f"{label}: {problem}")
+            problem, status = "bağlantı hatası", ""
+    raise HttpError(f"{label}: {problem}", status, retried=attempt > 0)
 
 
 class Firestore:
@@ -316,6 +351,7 @@ class Firestore:
         self.headers = {"Authorization": f"Bearer {access_token}",
                         "Content-Type": "application/json"}
         self.post = post
+        self.problems = []   # yalnız bir kısmı yazılamayan gruplar; main hata olarak bildirir
 
     def call(self, method, body):
         return self.post(f"{FIRESTORE_URL}{self.documents}:{method}",
@@ -354,27 +390,58 @@ class Firestore:
         Her yazma kendi updateTime önkoşuluyla bağımsızdır. Aynı sırada (başarılı mı, yeni updateTime)
         listesi döndürür; önkoşulu tutmayan kayıt (cihaz araya yazmış) False olur.
         """
-        outcome = []
-        for start in range(0, len(changes), PAGE_SIZE):
-            part = changes[start:start + PAGE_SIZE]
-            writes = []
-            for name, update_time, moment in part:
-                write = {"currentDocument": {"updateTime": update_time}}
-                if moment is None:
-                    write["delete"] = name
-                else:
-                    write["update"] = {"name": name, "fields": {
-                        "nextSendAt": {"timestampValue": format_time(moment)}}}
-                    write["updateMask"] = {"fieldPaths": ["nextSendAt"]}
-                writes.append(write)
-            answer = self.call("batchWrite", {"writes": writes})
-            statuses = answer.get("status", []) if isinstance(answer, dict) else []
-            results = answer.get("writeResults", []) if isinstance(answer, dict) else []
-            if len(statuses) != len(part) or len(results) != len(part):
-                raise SendError("Firestore batchWrite: beklenmeyen yanıt")
-            outcome += [(not (status or {}).get("code"), (result or {}).get("updateTime"))
-                        for status, result in zip(statuses, results)]
-        return outcome
+        if not changes:
+            return []
+        with ThreadPoolExecutor(WRITE_WORKERS) as pool:
+            outcome = list(pool.map(self.write_one, changes))
+        errors = [item for item in outcome if isinstance(item, SendError)]
+        if len(errors) == len(outcome):
+            raise errors[0]
+        # Bir kısmı yazıldıysa yalnız yazılamayanlar atlanır; yazılanların gönderimi sürer.
+        self.problems += sorted({f"{error} (kayıtların bir kısmı)" for error in errors})
+        return [(False, None) if isinstance(item, SendError) else item for item in outcome]
+
+    def write_one(self, change):
+        """Tek kayıt. Toplu batchWrite yerine commit: güvenlik kurallarıyla çalışan yazma budur."""
+        name, update_time, moment = change
+        write = {"currentDocument": {"updateTime": update_time}}
+        if moment is None:
+            write["delete"] = name
+        else:
+            write["update"] = {"name": name, "fields": {
+                "nextSendAt": {"timestampValue": format_time(moment)}}}
+            write["updateMask"] = {"fieldPaths": ["nextSendAt"]}
+        try:
+            answer = self.call("commit", {"writes": [write]})
+        except SendError as error:
+            return self.settle(change, error)
+        results = answer.get("writeResults") if isinstance(answer, dict) else None
+        if not isinstance(results, list) or len(results) != 1:
+            return SendError("Firestore commit: beklenmeyen yanıt")
+        return True, (results[0] or {}).get("updateTime")
+
+    def settle(self, change, error):
+        """Reddedilen yazma: kayıt değişmiş ya da silinmiş mi, yoksa yanıtı kaybolan ilk deneme mi yazmış?"""
+        name, _, moment = change
+        status, retried = getattr(error, "status", ""), getattr(error, "retried", False)
+        # Kurallar, silinmiş bir kaydı güncellemeyi PERMISSION_DENIED ile reddeder.
+        if status not in ("FAILED_PRECONDITION", "NOT_FOUND", "PERMISSION_DENIED"):
+            return error
+        if status != "PERMISSION_DENIED" and not retried:
+            return False, None
+        try:
+            rows = self.call("batchGet", {"documents": [name]})
+            document = rows[0].get("found")
+            if document is None:
+                return retried and moment is None, None
+            if status == "PERMISSION_DENIED":
+                return error
+            if moment is None:
+                return False, None
+            same = document["fields"]["nextSendAt"]["timestampValue"]
+            return parse_time(same) == parse_time(format_time(moment)), document["updateTime"]
+        except (SendError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return error
 
 
 # --- APNs ----------------------------------------------------------------------------------
@@ -606,7 +673,18 @@ def require_legacy_zones():
 
 
 def connect():
-    return Firestore(env_value("FIREBASE_PROJECT_ID"), google_access_token())
+    return Firestore(env_value("FIREBASE_PROJECT_ID"), firebase_id_token())
+
+
+def require_backups_closed():
+    """Kurallar yedekleri bu kimliğe kapatmalı; okunabiliyorsa yetki ayrımı bozulmuştur."""
+    try:
+        connect().call("runQuery", {"structuredQuery": {"from": [{"collectionId": "users"}], "limit": 1}})
+    except HttpError as error:
+        if error.status == "PERMISSION_DENIED":
+            return
+        raise
+    raise SendError("gönderici users koleksiyonunu okuyabiliyor (kuralları denetle)")
 
 
 def run_check():
@@ -615,8 +693,9 @@ def run_check():
         ("curl HTTP/2", require_http2),
         ("eski saat dilimi adları", require_legacy_zones),
         ("APNs anahtarı imzalıyor", apns_settings),
-        ("Google girişi ve Firestore sorgusu",
+        ("Firebase girişi ve Firestore sorgusu",
          lambda: connect().due(datetime.now(UTC), limit=1)),
+        ("kullanıcı yedekleri göndericiye kapalı", require_backups_closed),
     ]
     failed = False
     for label, action in steps:
@@ -661,12 +740,14 @@ def main(arguments=None):
             return 0
         require_http2()
         jwt, topic = apns_settings()
+        db = connect()
         counts, reasons, errors = run_send(
-            connect(), lambda plans, now: push(plans, jwt, topic, now),
+            db, lambda plans, now: push(plans, jwt, topic, now),
             lambda: datetime.now(UTC))
         print_counts("Sonuç:", counts)
         if reasons:
             print_counts("APNs hataları:", reasons)
+        errors += db.problems
         for error in errors:
             print(f"HATA: {error}")
         return 1 if errors else 0

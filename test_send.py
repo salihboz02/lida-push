@@ -47,7 +47,7 @@ NOW = utc(2026, 12, 17, 12, 0)  # İstanbul 15:00
 
 
 class FakeFirestore:
-    """runQuery ve batchWrite'ı önkoşullarıyla taklit eder; Firestore sınıfının post'u yerine geçer."""
+    """runQuery ve commit'i önkoşullarıyla taklit eder; Firestore sınıfının post'u yerine geçer."""
 
     def __init__(self):
         self.docs, self.version = {}, 0
@@ -99,25 +99,25 @@ class FakeFirestore:
         return [{"document": json.loads(json.dumps(self.docs[name]))} for _, name in rows] \
             or [{"readTime": "2026-12-17T12:00:00Z"}]
 
-    def batchWrite(self, body):
-        results, statuses = [], []
-        for write in body["writes"]:
-            name = write.get("delete") or write["update"]["name"]
-            doc = self.docs.get(name)
-            if not doc or doc["updateTime"] != write["currentDocument"]["updateTime"]:
-                results.append({})
-                statuses.append({"code": 9, "message": "önkoşul"})
-                continue
-            if "delete" in write:
-                del self.docs[name]
-                results.append({})
-            else:
-                assert write["updateMask"] == {"fieldPaths": ["nextSendAt"]}
-                doc["fields"].update(write["update"]["fields"])
-                doc["updateTime"] = self.stamp()
-                results.append({"updateTime": doc["updateTime"]})
-            statuses.append({})
-        return {"writeResults": results, "status": statuses}
+    def batchGet(self, body):
+        (name,) = body["documents"]
+        return [{"found": self.docs[name]} if name in self.docs else {"missing": name}]
+
+    def commit(self, body):
+        (write,) = body["writes"]
+        name = write.get("delete") or write["update"]["name"]
+        doc = self.docs.get(name)
+        if not doc:
+            raise send.HttpError("Firestore commit: HTTP 404", "NOT_FOUND")
+        if doc["updateTime"] != write["currentDocument"]["updateTime"]:
+            raise send.HttpError("Firestore commit: HTTP 400", "FAILED_PRECONDITION")
+        if "delete" in write:
+            del self.docs[name]
+            return {"writeResults": [{}]}
+        assert write["updateMask"] == {"fieldPaths": ["nextSendAt"]}
+        doc["fields"].update(write["update"]["fields"])
+        doc["updateTime"] = self.stamp()
+        return {"writeResults": [{"updateTime": doc["updateTime"]}]}
 
 
 class SlotTests(unittest.TestCase):
@@ -455,9 +455,38 @@ class RunTests(unittest.TestCase):
 
     def test_failed_claim_sends_nothing(self):
         self.fake.add("a")
-        self.fake.fail["batchWrite"] = 1
-        self.assertEqual(self.run_send()[2], ["Firestore batchWrite: HTTP 503"])
+        self.fake.fail["commit"] = 1
+        self.assertEqual(self.run_send()[2], ["Firestore commit: HTTP 503"])
         self.assertEqual(self.pushed, [])
+
+    def test_partly_failed_write(self):
+        names = [self.fake.add(uid) for uid in ("a", "b", "c")]
+        changes = [(name, self.fake.docs[name]["updateTime"], NOW) for name in names]
+        changes[1] = (names[1], "eski", NOW)
+        self.assertEqual([ok for ok, _ in self.db.write(changes)], [True, False, True])
+        self.fake.fail["commit"] = 1
+        changes = [(name, self.fake.docs[name]["updateTime"], None) for name in names]
+        self.assertEqual(sorted(ok for ok, _ in self.db.write(changes)), [False, True, True])
+        self.assertEqual(self.db.write([]), [])
+        self.assertEqual(self.db.problems, ["Firestore commit: HTTP 503 (kayıtların bir kısmı)"])
+
+    def test_lost_answer_counts_as_written(self):
+        """İlk deneme yazıldı, yanıtı kayboldu; ikincisi önkoşula takıldı."""
+        name = self.fake.add("a")
+        moment = NOW + timedelta(days=1)
+        stale = (name, self.fake.docs[name]["updateTime"], moment)
+        self.assertEqual(self.db.write([stale])[0][0], True)
+        error = send.HttpError("x", "FAILED_PRECONDITION", retried=True)
+        self.assertEqual(self.db.settle(stale, error), (True, self.fake.docs[name]["updateTime"]))
+        self.assertFalse(self.db.settle((name, "x", NOW), error)[0])
+        self.assertFalse(self.db.settle(stale, send.HttpError("x", "FAILED_PRECONDITION"))[0])
+
+    def test_denied_write(self):
+        name = self.fake.add("a")
+        error = send.HttpError("x", "PERMISSION_DENIED")
+        self.assertIs(self.db.settle((name, "x", NOW), error), error)
+        del self.fake.docs[name]
+        self.assertEqual(self.db.settle((name, "x", NOW), error), (False, None))
 
     def test_time_budget(self):
         self.fake.add("a")
@@ -472,6 +501,38 @@ class RunTests(unittest.TestCase):
         counts = send.run_dry(self.db, NOW, load_zone)
         self.assertEqual(counts, {"okunan": 2, "gönderilecek": 1, "bozuk, ertelenecek": 1})
         self.assertEqual(json.dumps(self.fake.docs), before)
+
+
+class FirebaseLoginTests(unittest.TestCase):
+    ENV = {"GCP_SA_JSON": json.dumps({"client_email": "e@x", "private_key": "k"}),
+           "APNS_TOPIC": "com.x.eng", "FIREBASE_API_KEY": "a&b", "FIREBASE_PROJECT_ID": "p"}
+
+    def test_signs_in_as_sender(self):
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(send, "normalize_pem", side_effect=lambda key: key), \
+                mock.patch.object(send, "make_jwt", return_value="jwt") as jwt, \
+                mock.patch.object(send, "http_post", return_value={"idToken": "id"}) as post:
+            self.assertEqual(send.firebase_id_token(), "id")
+        claims = jwt.call_args.args[1]
+        self.assertEqual((claims["uid"], claims["iss"], claims["sub"]), (send.SENDER_UID, "e@x", "e@x"))
+        self.assertTrue(post.call_args.args[0].endswith("?key=a%26b"))
+        self.assertEqual(post.call_args.args[2]["X-Ios-Bundle-Identifier"], "com.x.eng")
+
+    def test_error_status_hides_details(self):
+        self.assertEqual(send.error_status(b'{"error": {"status": "NOT_FOUND", "message": "gizli"}}'), "NOT_FOUND")
+        self.assertEqual(send.error_status(b'{"error": {"status": "gizli uid"}}'), "")
+        self.assertEqual(send.error_status(b"[]"), "")
+        self.assertEqual(send.error_status(b'[{"error": {"status": "PERMISSION_DENIED"}}]'), "PERMISSION_DENIED")
+
+    def test_backups_must_be_closed(self):
+        def check(**behaviour):
+            with mock.patch.object(send, "connect", return_value=mock.Mock(call=mock.Mock(**behaviour))):
+                send.require_backups_closed()
+        check(side_effect=send.HttpError("x", "PERMISSION_DENIED"))
+        with self.assertRaises(send.SendError):
+            check(return_value=[{}])
+        with self.assertRaises(send.SendError):
+            check(side_effect=send.HttpError("x", "UNAVAILABLE"))
 
 
 class OutputTests(unittest.TestCase):

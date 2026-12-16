@@ -49,6 +49,7 @@ jobs:
           APNS_TOPIC: ${{ secrets.APNS_TOPIC }}
           GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
         run: python3 send.py "--$MODE"
 
   # Herkese açık depoda 60 gün hareket olmazsa GitHub zamanlamayı kapatır. Bu çağrının sayacı

@@ -12,8 +12,12 @@ Kelime ya da ilerleme bilgisi burada yoktur; soruyu telefon kendi içinden çize
 | `APNS_KEY_ID` | Anahtarın 10 karakterlik kimliği |
 | `APPLE_TEAM_ID` | 10 karakterlik takım kimliği |
 | `APNS_TOPIC` | Uygulamanın paket kimliği |
-| `GCP_SA_JSON` | Servis hesabının JSON dosyasının tamamı (yalnız `Cloud Datastore User` rolü) |
+| `GCP_SA_JSON` | Servis hesabının JSON dosyasının tamamı. Hesabın **hiçbir IAM rolü olmamalı**: yalnız giriş belirteci imzalar |
 | `FIREBASE_PROJECT_ID` | Firebase proje kimliği |
+| `FIREBASE_API_KEY` | Firebase API anahtarı (uygulama ayar dosyasındaki `API_KEY`; gizli değildir) |
+
+Gönderici Firestore'a `lida-push-sender` adlı Firebase kullanıcısı olarak girer; kurallar ona yalnız bildirim kayıtlarını açar,
+kullanıcı yedeklerini açmaz (`check` bunu da dener).
 
 Bu değerler hiçbir dosyaya yazılmaz. Depo ve çalışma günlükleri herkese açıktır.
 
