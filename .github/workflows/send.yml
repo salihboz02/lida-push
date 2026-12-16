@@ -1,0 +1,66 @@
+name: Günün sorusu
+
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+    - cron: "13 3 * * 1" # haftalık: iş akışını etkin tut
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Ne yapılsın?"
+        type: choice
+        options: [dry-run, check, send]
+        default: dry-run
+
+permissions: {}
+
+jobs:
+  send:
+    # Zamanlanmış çalışma yalnız PUSH_ENABLED depo değişkeni 'true' ise gönderir.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.schedule != '13 3 * * 1' && vars.PUSH_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: send
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Testler
+        run: python3 -m unittest -q
+
+      - name: Eski saat dilimi adları (Asia/Calcutta gibi)
+        run: |
+          install="sudo apt-get install -y -q --no-install-recommends tzdata-legacy"
+          $install || { sudo apt-get update -q && $install; }
+
+      - name: Çalıştır
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'send' || inputs.mode }}
+          APNS_P8: ${{ secrets.APNS_P8 }}
+          APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APNS_TOPIC: ${{ secrets.APNS_TOPIC }}
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+        run: python3 send.py "--$MODE"
+
+  # Herkese açık depoda 60 gün hareket olmazsa GitHub zamanlamayı kapatır. Bu çağrının sayacı
+  # sıfırladığı belgelenmemiş; yalnız bir deneme.
+  keepalive:
+    if: github.event.schedule == '13 3 * * 1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: İş akışını yeniden etkinleştir
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --silent -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/send.yml/enable"

@@ -1,0 +1,12 @@
+# Gizli dosyalar asla commit edilmez
+*.p8
+*.pem
+*.key
+*.json
+*.plist
+.env*
+
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
