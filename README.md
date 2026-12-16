@@ -25,8 +25,8 @@ Bu değerler hiçbir dosyaya yazılmaz. Depo ve çalışma günlükleri herkese 
 
 Zamanlanmış çalışma, depo değişkeni `PUSH_ENABLED` tam olarak `true` olmadıkça hiçbir şey göndermez. Önce elle `check` ve
 `dry-run` çalıştır; ikisi de sorunsuzsa Settings → Secrets and variables → Actions → **Variables** sekmesinde
-`PUSH_ENABLED` = `true` ekle. Durdurmak için değişkeni sil ya da `false` yap; kapalıyken süresi dolan
-kayıtlar da silinmez (gizlilik metnindeki "yaklaşık 30 gün" buna bağlı), bu yüzden uzun süre kapalı bırakma. Elle çalıştırma bundan etkilenmez.
+`PUSH_ENABLED` = `true` ekle. Durdurmak için değişkeni sil ya da `false` yap. Süresi dolan kayıtları günlük
+temizlik (`cleanup`) gönderim kapalıyken de siler (gizlilik metnindeki "yaklaşık 30 gün" buna bağlı). Elle çalıştırma bundan etkilenmez.
 
 ## Elle çalıştırma
 
@@ -34,6 +34,7 @@ Actions → Günün sorusu → Run workflow:
 
 - `check`: anahtarları ve Firestore okumasını dener. Apple'ın anahtarı kabul ettiği ancak ilk gerçek gönderimde görülür.
 - `dry-run`: kayıtları okur, ne yapılacağını yazar; hiçbir şey göndermez.
+- `cleanup`: yalnız süresi dolan kayıtları siler.
 - `send`: zamanı gelenleri gönderir (zamanlanmış çalışma da bunu yapar).
 
 Günlükte sayılar yalnız aralık olarak görünür (1–9, 10–99 gibi).

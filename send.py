@@ -642,6 +642,21 @@ def run_send(db, push_batch, clock, zones=load_zone, monotonic=time.monotonic):
     return counts, reasons, errors
 
 
+def run_cleanup(db, now, zones=load_zone):
+    """Gönderim kapalıyken de süresi dolan kayıtları siler; gönderim yapmaz, başka kayda dokunmaz.
+
+    Süresi dolan kaydın `nextSendAt`'i de geçmiştir, bu yüzden `due` hepsini bulur.
+    """
+    documents = db.due(now)
+    counts = Counter({"okunan": len(documents)})
+    plans = [plan_for(document, now, zones) for document in documents]
+    stale = [plan for plan in plans if plan and plan.action in ("expired", "unsupported")]
+    done = sum(ok for ok, _ in db.write([(plan.name, plan.update_time, None) for plan in stale]))
+    counts["süresi dolmuş, silinen"] = done
+    counts["değişmiş, atlanan"] = len(stale) - done
+    return counts
+
+
 def run_dry(db, now, zones=load_zone):
     labels = {"send": "gönderilecek", "shift": "kaydırılacak",
               "expired": "süresi dolmuş, silinecek",
@@ -727,6 +742,7 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(description="LIDA Günün sorusu göndericisi")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--send", action="store_true", help="gönder")
+    mode.add_argument("--cleanup", action="store_true", help="yalnız süresi dolan kayıtları sil")
     mode.add_argument("--dry-run", action="store_true", help="oku ve say; yazma, gönderme")
     mode.add_argument("--check", action="store_true", help="kimlik bilgilerini dene")
     options = parser.parse_args(arguments)
@@ -738,6 +754,12 @@ def main(arguments=None):
         if options.dry_run:
             print_counts("Deneme (yazma ve gönderme yok):", run_dry(connect(), datetime.now(UTC)))
             return 0
+        if options.cleanup:
+            db = connect()
+            print_counts("Temizlik:", run_cleanup(db, datetime.now(UTC)))
+            for error in db.problems:
+                print(f"HATA: {error}")
+            return 1 if db.problems else 0
         require_http2()
         jwt, topic = apns_settings()
         db = connect()

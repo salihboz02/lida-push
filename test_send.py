@@ -325,6 +325,14 @@ class RunTests(unittest.TestCase):
         self.run_send()
         self.assertEqual(self.pushed, [])  # ikinci çalışma aynı gün göndermez
 
+    def test_cleanup_deletes_only_expired(self):
+        fresh = self.fake.add("fresh")
+        old = self.fake.add("old", activeUntil=NOW - timedelta(minutes=1))
+        before = self.fake.next_send(fresh)
+        counts = send.run_cleanup(self.db, NOW, load_zone)
+        self.assertEqual((counts["süresi dolmuş, silinen"], old in self.fake.docs), (1, False))
+        self.assertEqual(self.fake.next_send(fresh), before)
+
     def test_paging_and_limit(self):
         for index in range(650):
             self.fake.add(f"u{index:04d}")

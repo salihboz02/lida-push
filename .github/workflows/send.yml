@@ -3,22 +3,23 @@ name: Günün sorusu
 on:
   schedule:
     - cron: "7,27,47 * * * *"
+    - cron: "33 2 * * *" # günlük temizlik: PUSH_ENABLED kapalıyken de çalışır
     - cron: "13 3 * * 1" # haftalık: iş akışını etkin tut
   workflow_dispatch:
     inputs:
       mode:
         description: "Ne yapılsın?"
         type: choice
-        options: [dry-run, check, send]
+        options: [dry-run, check, cleanup, send]
         default: dry-run
 
 permissions: {}
 
 jobs:
   send:
-    # Zamanlanmış çalışma yalnız PUSH_ENABLED depo değişkeni 'true' ise gönderir.
+    # Zamanlanmış çalışma yalnız PUSH_ENABLED depo değişkeni 'true' ise gönderir; günlük temizlik hep çalışır.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' || github.event.schedule == '33 2 * * *' ||
       (github.event.schedule != '13 3 * * 1' && vars.PUSH_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -42,7 +43,7 @@ jobs:
 
       - name: Çalıştır
         env:
-          MODE: ${{ github.event_name == 'schedule' && 'send' || inputs.mode }}
+          MODE: ${{ github.event.schedule == '33 2 * * *' && 'cleanup' || github.event_name == 'schedule' && 'send' || inputs.mode }}
           APNS_P8: ${{ secrets.APNS_P8 }}
           APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
