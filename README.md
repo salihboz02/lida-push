@@ -36,6 +36,14 @@ Actions → Günün sorusu → Run workflow:
 - `dry-run`: kayıtları okur, ne yapılacağını yazar; hiçbir şey göndermez.
 - `cleanup`: yalnız süresi dolan kayıtları siler.
 - `send`: zamanı gelenleri gönderir (zamanlanmış çalışma da bunu yapar).
+- `auto`: `send` ile aynı, ama yalnız `PUSH_ENABLED` `true` ise. Bunu Cloudflare zamanlayıcısı kullanır.
+
+## Cloudflare zamanlayıcısı
+
+GitHub'ın zamanlayıcısı saatlerce gecikebildiği için `cloudflare/timer.mjs` (Worker `lida-push-timer`, cron `*/20 * * * *`)
+işi 20 dakikada bir başlatır. Tek sırrı `GH_TOKEN`: yalnız bu depoya açık, "Actions: read and write" yetkili ince ayarlı
+GitHub anahtarı; Cloudflare'de Secret olarak durur. Süresi dolarsa GitHub'ın kendi zamanlaması yedek olarak sürer.
+Test: `node --test cloudflare/timer.test.mjs`.
 
 Günlükte sayılar yalnız aralık olarak görünür (1–9, 10–99 gibi).
 

@@ -10,16 +10,17 @@ on:
       mode:
         description: "Ne yapılsın?"
         type: choice
-        options: [dry-run, check, cleanup, send]
+        options: [dry-run, check, cleanup, send, auto]
         default: dry-run
 
 permissions: {}
 
 jobs:
   send:
-    # Zamanlanmış çalışma yalnız PUSH_ENABLED depo değişkeni 'true' ise gönderir; günlük temizlik hep çalışır.
+    # Zamanlanmış çalışma ve `auto` (Cloudflare zamanlayıcısı) yalnız PUSH_ENABLED depo değişkeni 'true' ise
+    # gönderir; günlük temizlik hep çalışır.
     if: >-
-      github.event_name == 'workflow_dispatch' || github.event.schedule == '33 2 * * *' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.mode != 'auto' || vars.PUSH_ENABLED == 'true')) || github.event.schedule == '33 2 * * *' ||
       (github.event.schedule != '13 3 * * 1' && vars.PUSH_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -43,7 +44,7 @@ jobs:
 
       - name: Çalıştır
         env:
-          MODE: ${{ github.event.schedule == '33 2 * * *' && 'cleanup' || github.event_name == 'schedule' && 'send' || inputs.mode }}
+          MODE: ${{ github.event.schedule == '33 2 * * *' && 'cleanup' || (github.event_name == 'schedule' || inputs.mode == 'auto') && 'send' || inputs.mode }}
           APNS_P8: ${{ secrets.APNS_P8 }}
           APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
